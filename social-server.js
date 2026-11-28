@@ -7,7 +7,7 @@ const configured=()=>!!(process.env.MCP_ACCESS_TOKEN&&process.env.META_ACCESS_TO
 const issuer="https://social-mcp-production-3e92b771.up.railway.app";
 const resource=issuer+"/api/mcp";
 const callback="https://chatgpt.com/connector_platform_oauth_redirect";
-const scope="social.read social.publish";
+const scope="social.read social.publish whatsapp.send";
 const metadata=issuer+"/.well-known/oauth-protected-resource/api/mcp";
 const codes=new Map(), pending=new Map(), tokens=new Map();
 const random=()=>randomBytes(32).toString("base64url");
@@ -41,7 +41,7 @@ async function oauth(req,res,url){
   if(Object.values(checks).some(x=>!x)){console.log("[oauth-rejected] "+JSON.stringify(Object.keys(checks).filter(k=>!checks[k])));return send(res,400,{error:"invalid_request"});}
   const granted=requested.join(" ");
   const tx=random();put(pending,tx,{client,redirect,challenge,state,aud,granted,exp:Date.now()+300000});
-  return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas integrações Nexora configuradas e publicar conteúdo aprovado. Permissões solicitadas: '+(requested.includes("social.publish")?"leitura e publicação mediante aprovação":"somente leitura")+ '.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
+  return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas integrações Nexora configuradas e publicar conteúdo aprovado. Permissões solicitadas: '+([requested.includes("social.read")?"leitura":"",requested.includes("social.publish")?"publicação mediante aprovação":"",requested.includes("whatsapp.send")?"envio WhatsApp mediante aprovação":""].filter(Boolean).join(", "))+ '.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
  }
  if(path==="/oauth/authorize"&&req.method==="POST"){
   if(req.headers.origin && req.headers.origin!=="null" && req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
@@ -91,6 +91,7 @@ const tools=[
 const integrations=[
  {name:"consultar_integracoes",description:"Mostra quais integrações estão configuradas, sem revelar credenciais.",inputSchema:empty},
  {name:"waha_status",description:"Consulta o estado da sessão WAHA existente, sem enviar mensagens.",inputSchema:empty},
+ {name:"waha_enviar_texto",description:"Envia uma única mensagem de texto ao número indicado. Execute somente após o usuário aprovar explicitamente o destinatário e o texto. Nunca repita automaticamente após erro.",inputSchema:{type:"object",properties:{phone:{type:"string",pattern:"^[1-9][0-9]{7,14}$"},text:{type:"string",minLength:1,maxLength:2000},confirm:{type:"boolean",const:true}},required:["phone","text","confirm"],additionalProperties:false}},
  {name:"google_listar_arquivos",description:"Lista arquivos do Drive autorizados, somente leitura.",inputSchema:empty},
  {name:"google_listar_agendas",description:"Lista agendas autorizadas, somente leitura.",inputSchema:empty},
  {name:"google_listar_emails",description:"Lista identificadores de mensagens recentes do Gmail autorizado.",inputSchema:empty},
@@ -113,6 +114,21 @@ async function wahaRequest(path,method="GET",data,raw=false){
  const response=await fetch(wahaOrigin+path,options);
  if(!response.ok)throw Error("WAHA HTTP "+response.status);
  return raw?response:response.json();
+}
+const recentWahaSends=new Map();
+async function sendWahaText(args){
+ if(args.confirm!==true||typeof args.phone!=="string"||!/^[1-9][0-9]{7,14}$/.test(args.phone)||typeof args.text!=="string"||!args.text.trim()||args.text.length>2000)throw Error("Invalid WhatsApp message");
+ const session=process.env.WAHA_SESSION;
+ if(session!=="default")throw Error("WAHA session not configured");
+ const status=await wahaRequest("/api/sessions/default");
+ if(status.status!=="WORKING")throw Error("WAHA session not working");
+ const key=hash(args.phone+"\n"+args.text);
+ if(get(recentWahaSends,key))throw Error("Duplicate or uncertain send; review WhatsApp before retrying");
+ put(recentWahaSends,key,{exp:Date.now()+600000});
+ const result=await wahaRequest("/api/sendText","POST",{session,chatId:args.phone+"@c.us",text:args.text});
+ if(!result?.id)throw Error("WAHA send outcome uncertain");
+ console.log("[waha-send] accepted");
+ return {ok:true,status:"accepted",id:typeof result.id==="string"?result.id:result.id._serialized||null};
 }
 const panelSessions=new Map(), panelLoginChallenges=new Map();
 const panelCookie="__Host-nexora_wa";
@@ -149,6 +165,18 @@ async function wahaPanel(req,res,path){
   else if(status.status==="STOPPED"||status.status==="FAILED")await wahaRequest("/api/sessions/default/start","POST",{});
   res.writeHead(303,{Location:"/whatsapp","Cache-Control":"no-store"});return res.end();
  }
+ if(path==="/whatsapp/send"&&req.method==="POST"){
+  const q=new URLSearchParams(await body(req));
+  if(!equal(q.get("csrf")||"",auth.csrf))return send(res,403,{error:"access_denied"});
+  auth.csrf=random();
+  try{
+   await sendWahaText({phone:q.get("phone"),text:q.get("message"),confirm:q.get("confirm")==="yes"});
+   return panelPage(res,200,'<p>Mensagem aceita pelo WAHA. Confira o recebimento no WhatsApp.</p><a href="/whatsapp">Voltar</a>');
+  }catch(e){
+   console.log("[waha-send] "+(/^WAHA HTTP \d+$/.test(e.message)?e.message:"not confirmed"));
+   return panelPage(res,400,'<p>Envio não confirmado. Confira o WhatsApp antes de tentar novamente.</p><a href="/whatsapp">Voltar</a>');
+  }
+ }
  if(path==="/whatsapp/qr"&&req.method==="GET"){
   const status=await wahaRequest("/api/sessions/default");
   if(status.status!=="SCAN_QR_CODE")return send(res,409,{error:"QR not ready"});
@@ -161,7 +189,7 @@ async function wahaPanel(req,res,path){
   let status="NOT_CREATED";try{status=(await wahaRequest("/api/sessions/default")).status;}catch(e){if(e.message!=="WAHA HTTP 404")throw e;}
   const known=["NOT_CREATED","STOPPED","FAILED","STARTING","SCAN_QR_CODE","WORKING"];if(!known.includes(status))status="UNKNOWN";
   const start='<form method="post" action="/whatsapp/start"><input type="hidden" name="csrf" value="'+auth.csrf+'"><button>Iniciar sessão / gerar QR</button></form>';
-  return panelPage(res,200,'<p>Status: <strong>'+status+'</strong></p>'+(status==="WORKING"?'<p>WhatsApp conectado.</p>':status==="SCAN_QR_CODE"?'<img src="/whatsapp/qr" alt="QR Code do WhatsApp"><p>No celular: WhatsApp → Aparelhos conectados → Conectar aparelho.</p>':["NOT_CREATED","STOPPED","FAILED"].includes(status)?start:'<p>Aguarde a inicialização.</p>')+'<a href="/whatsapp">Atualizar status / QR</a>');
+  return panelPage(res,200,'<p>Status: <strong>'+status+'</strong></p>'+(status==="WORKING"?'<p>WhatsApp conectado.</p><form method="post" action="/whatsapp/send"><input type="hidden" name="csrf" value="'+auth.csrf+'"><label>Número com DDI e DDD<input name="phone" inputmode="numeric" pattern="[1-9][0-9]{7,14}" required placeholder="55..."></label><label>Mensagem<textarea name="message" maxlength="2000" required rows="4" style="box-sizing:border-box;width:100%;margin:12px 0;padding:12px"></textarea></label><label><input style="width:auto;display:inline" type="checkbox" name="confirm" value="yes" required> Confirmo este destinatário e texto</label><button>Enviar mensagem</button></form>':status==="SCAN_QR_CODE"?'<img src="/whatsapp/qr" alt="QR Code do WhatsApp"><p>No celular: WhatsApp → Aparelhos conectados → Conectar aparelho.</p>':["NOT_CREATED","STOPPED","FAILED"].includes(status)?start:'<p>Aguarde a inicialização.</p>')+'<a href="/whatsapp">Atualizar status / QR</a>');
  }
  return send(res,404,{error:"Not found"});
  }catch(e){console.log("[waha-panel] "+(/^WAHA HTTP \d+$/.test(e.message)?e.message:"connection or request failed"));return panelPage(res,502,'<p>WAHA indisponível. Aguarde e atualize a página.</p><a href="/whatsapp">Voltar</a>');}
@@ -175,6 +203,7 @@ async function googleToken(){
 }
 async function runIntegration(name,args){
  if(name==="consultar_integracoes")return {meta:!!process.env.META_ACCESS_TOKEN,google:googleReady(),waha:wahaReady(),mode:"read_publish"};
+ if(name==="waha_enviar_texto")return sendWahaText(args);
  if(name==="waha_status"){
   if(!wahaReady())throw Error("WAHA not configured");
   const session=process.env.WAHA_SESSION;
@@ -287,7 +316,7 @@ createServer(async(req,res)=>{
  const auth=oauthAuthorized(req);
  if(!auth){res.setHeader("WWW-Authenticate",`Bearer resource_metadata="${metadata}", scope="social.read"`);return send(res,401,{error:"Unauthorized"});}
  if(req.method!=="POST"){res.setHeader("Allow","POST");return send(res,405,{error:"Method not allowed"});}
- const requiredScopes=t=>publishingNames.has(t.name)&&t.name!=="consultar_processamento"?["social.publish"]:["social.read"];
+ const requiredScopes=t=>t.name==="waha_enviar_texto"?["whatsapp.send"]:publishingNames.has(t.name)&&t.name!=="consultar_processamento"?["social.publish"]:["social.read"];
  const permitted=t=>requiredScopes(t).every(x=>auth.scope.split(" ").includes(x));
  let id=null;
  try{
@@ -297,9 +326,9 @@ createServer(async(req,res)=>{
   if(body.id===undefined){res.writeHead(202);return res.end();}
   let result;
   switch(body.method){
-   case "initialize":result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(body.params?.protocolVersion)?body.params.protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"nexora-social-mcp",version:"1.1.0"}};break;
+   case "initialize":result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(body.params?.protocolVersion)?body.params.protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"nexora-social-mcp",version:"1.2.0"}};break;
    case "ping":result={};break;
-   case "tools/list":result={tools:tools.filter(permitted).map(t=>({...t,annotations:{readOnlyHint:!publishingNames.has(t.name)||t.name==="consultar_processamento",destructiveHint:t.name==="publicar_conteudo",idempotentHint:!publishingNames.has(t.name)||t.name==="consultar_processamento",openWorldHint:true},securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}],_meta:{securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}]}}))};break;
+   case "tools/list":result={tools:tools.filter(permitted).map(t=>({...t,annotations:{readOnlyHint:t.name!=="waha_enviar_texto"&&(!publishingNames.has(t.name)||t.name==="consultar_processamento"),destructiveHint:t.name==="publicar_conteudo",idempotentHint:t.name!=="waha_enviar_texto"&&(!publishingNames.has(t.name)||t.name==="consultar_processamento"),openWorldHint:true},securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}],_meta:{securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}]}}))};break;
    case "tools/call":{
     const name=body.params?.name;
     if(!tools.some(t=>t.name===name&&permitted(t)))return send(res,200,{jsonrpc:"2.0",id,error:{code:-32602,message:"Unknown tool"}});
