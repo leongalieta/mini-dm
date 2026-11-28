@@ -41,8 +41,10 @@ async function oauth(req,res,url){
   return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas contas da Meta. Acesso somente de leitura.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
  }
  if(path==="/oauth/authorize"&&req.method==="POST"){
-  if(req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
+  if(req.headers.origin && req.headers.origin!=="null" && req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
+  if(req.headers["sec-fetch-site"]==="cross-site")return send(res,403,{error:"access_denied"});
   const q=new URLSearchParams(await body(req)),tx=q.get("tx"),p=get(pending,tx);
+  // The unpredictable, short-lived, single-use transaction binds the form to the PKCE request.
   if(!p)return send(res,400,{error:"expired_request"});
   if(Date.now()-windowStart>600000){windowStart=Date.now();failureCount=0;}
   if(failureCount>=10)return send(res,429,{error:"try_again_later"});
