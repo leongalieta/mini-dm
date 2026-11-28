@@ -18,7 +18,7 @@ const validClient=id=>typeof id==="string"&&/^[\w-]{43}\.[\w-]{43}$/.test(id)&&e
 function put(map,k,v){for(const [key,item] of map)if(item.exp<=Date.now())map.delete(key);if(map.size>=1000)throw Error("Capacity");map.set(k,v);}
 function get(map,k){const v=map.get(k);return v&&v.exp>Date.now()?v:null;}
 async function body(req){let s="";for await(const c of req){s+=c;if(Buffer.byteLength(s)>16384)throw Error("Too large");}return s;}
-function form(res,status,content){res.writeHead(status,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","X-Content-Type-Options":"nosniff"});res.end(content);}
+function form(res,status,content){res.writeHead(status,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'","X-Content-Type-Options":"nosniff"});res.end(content);}
 const resourceDoc={resource,authorization_servers:[issuer],scopes_supported:[scope],bearer_methods_supported:["header"]};
 const authDoc={issuer,authorization_endpoint:issuer+"/oauth/authorize",token_endpoint:issuer+"/oauth/token",registration_endpoint:issuer+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code"],token_endpoint_auth_methods_supported:["none"],code_challenge_methods_supported:["S256"],scopes_supported:[scope],authorization_response_iss_parameter_supported:true};
 let failureCount=0, windowStart=0;
@@ -49,8 +49,9 @@ async function oauth(req,res,url){
   if(Date.now()-windowStart>600000){windowStart=Date.now();failureCount=0;}
   if(failureCount>=10)return send(res,429,{error:"try_again_later"});
   if(!equal(q.get("password")||"",process.env.MCP_ACCESS_TOKEN)){failureCount++;return form(res,403,"<h1>Senha incorreta</h1><p>Volte e tente novamente.</p>");}
-  failureCount=0;pending.delete(tx);const code=random();put(codes,hash(code),{...p,exp:Date.now()+60000});
+  failureCount=0;pending.delete(tx);const code=random();put(codes,hash(code),{...p,exp:Date.now()+180000});
   const dest=new URL(p.redirect);dest.searchParams.set("code",code);dest.searchParams.set("state",p.state);dest.searchParams.set("iss",issuer);
+  console.log("[oauth] password accepted; returning callback");
   res.writeHead(303,{Location:dest.toString(),"Cache-Control":"no-store","Referrer-Policy":"no-referrer"});return res.end();
  }
  if(path==="/oauth/token"&&req.method==="POST"){
