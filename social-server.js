@@ -7,7 +7,7 @@ const configured=()=>!!(process.env.MCP_ACCESS_TOKEN&&process.env.META_ACCESS_TO
 const issuer="https://social-mcp-production-3e92b771.up.railway.app";
 const resource=issuer+"/api/mcp";
 const callback="https://chatgpt.com/connector_platform_oauth_redirect";
-const scope="social.read";
+const scope="social.read social.publish";
 const metadata=issuer+"/.well-known/oauth-protected-resource/api/mcp";
 const codes=new Map(), pending=new Map(), tokens=new Map();
 const random=()=>randomBytes(32).toString("base64url");
@@ -19,8 +19,8 @@ function put(map,k,v){for(const [key,item] of map)if(item.exp<=Date.now())map.de
 function get(map,k){const v=map.get(k);return v&&v.exp>Date.now()?v:null;}
 async function body(req){let s="";for await(const c of req){s+=c;if(Buffer.byteLength(s)>16384)throw Error("Too large");}return s;}
 function form(res,status,content){res.writeHead(status,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'","X-Content-Type-Options":"nosniff"});res.end(content);}
-const resourceDoc={resource,authorization_servers:[issuer],scopes_supported:[scope],bearer_methods_supported:["header"]};
-const authDoc={issuer,authorization_endpoint:issuer+"/oauth/authorize",token_endpoint:issuer+"/oauth/token",registration_endpoint:issuer+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code"],token_endpoint_auth_methods_supported:["none"],code_challenge_methods_supported:["S256"],scopes_supported:[scope],authorization_response_iss_parameter_supported:true};
+const resourceDoc={resource,authorization_servers:[issuer],scopes_supported:scope.split(" "),bearer_methods_supported:["header"]};
+const authDoc={issuer,authorization_endpoint:issuer+"/oauth/authorize",token_endpoint:issuer+"/oauth/token",registration_endpoint:issuer+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code"],token_endpoint_auth_methods_supported:["none"],code_challenge_methods_supported:["S256"],scopes_supported:scope.split(" "),authorization_response_iss_parameter_supported:true};
 let failureCount=0, windowStart=0;
 async function oauth(req,res,url){
  const path=url.pathname;
@@ -36,9 +36,9 @@ async function oauth(req,res,url){
  }
  if(path==="/oauth/authorize"&&req.method==="GET"){
   const q=url.searchParams,client=q.get("client_id"),redirect=q.get("redirect_uri"),challenge=q.get("code_challenge"),state=q.get("state"),aud=q.get("resource")||resource;
-  if(!validClient(client)||redirect!==callback||q.get("response_type")!=="code"||q.get("code_challenge_method")!=="S256"||!challenge||! /^[\w-]{43}$/.test(challenge)||aud!==resource||!state||state.length>2048||(q.get("scope")&&q.get("scope")!==scope))return send(res,400,{error:"invalid_request"});
+  if(!validClient(client)||redirect!==callback||q.get("response_type")!=="code"||q.get("code_challenge_method")!=="S256"||!challenge||! /^[\w-]{43}$/.test(challenge)||aud!==resource||!state||state.length>2048||(q.get("scope")&&q.get("scope").split(/\s+/).sort().join(" ")!==scope.split(" ").sort().join(" ")))return send(res,400,{error:"invalid_request"});
   const tx=random();put(pending,tx,{client,redirect,challenge,state,aud,exp:Date.now()+300000});
-  return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas integrações Nexora configuradas. Acesso somente de leitura.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
+  return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas integrações Nexora configuradas e publicar conteúdo aprovado. Acesso de leitura e publicação mediante aprovação.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
  }
  if(path==="/oauth/authorize"&&req.method==="POST"){
   if(req.headers.origin && req.headers.origin!=="null" && req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
@@ -107,7 +107,7 @@ async function googleToken(){
  return result.access_token;
 }
 async function runIntegration(name,args){
- if(name==="consultar_integracoes")return {meta:!!process.env.META_ACCESS_TOKEN,google:googleReady(),waha:wahaReady(),mode:"read_only"};
+ if(name==="consultar_integracoes")return {meta:!!process.env.META_ACCESS_TOKEN,google:googleReady(),waha:wahaReady(),mode:"read_publish"};
  if(name==="waha_status"){
   if(!wahaReady())throw Error("WAHA not configured");
   const session=process.env.WAHA_SESSION;
@@ -126,10 +126,81 @@ async function runIntegration(name,args){
  return integrationJson(url,{headers:{Authorization:"Bearer "+await googleToken()}});
 }
 
- tools.push(...integrations);
+
+const drafts=new Map();
+const publishingNames=new Set(["preparar_publicacao","publicar_conteudo","consultar_processamento"]);
+const draftSchema={type:"object",properties:{draft_id:{type:"string",pattern:"^[A-Za-z0-9_-]{43}$"}},required:["draft_id"],additionalProperties:false};
+const publishingTools=[
+{name:"preparar_publicacao",description:"Prepara uma prévia sem publicar. Mostre a conta, mídia e legenda ao usuário e peça aprovação explícita antes de publicar.",inputSchema:{type:"object",properties:{account_id:{type:"string",pattern:"^[0-9]+$"},platform:{type:"string",enum:["instagram","facebook"]},format:{type:"string",enum:["image","carousel","reel","text"]},caption:{type:"string",maxLength:2200},media_urls:{type:"array",maxItems:10,items:{type:"string",format:"uri"}}},required:["account_id","platform","format","caption","media_urls"],additionalProperties:false}},
+{name:"consultar_processamento",description:"Consulta o estado de um rascunho ou contêiner preparado pelo MCP.",inputSchema:draftSchema},
+{name:"publicar_conteudo",description:"Publica o rascunho aprovado. Chame somente após aprovação explícita do usuário para a conta, legenda e mídia exibidas. Não repita automaticamente se houver erro.",inputSchema:{...draftSchema,properties:{...draftSchema.properties,confirm:{type:"boolean",const:true}},required:["draft_id","confirm"]}}
+];
+function safeMedia(value){
+ if(typeof value!=="string"||value.length>2048)throw Error("URL inválida");
+ const u=new URL(value);
+ if(u.protocol!=="https:"||u.username||u.password||u.port||!u.hostname.includes(".")||/^\d|^\[/.test(u.hostname)||/\.(local|internal|localhost|lan|test)$/.test(u.hostname))throw Error("URL HTTPS pública necessária");
+ return u.href;
+}
+async function pageToken(pageId){
+ const data=await graph(pageId,{fields:"access_token"});
+ if(!data.access_token)throw Error("Token da página indisponível");
+ return data.access_token;
+}
+async function writeGraph(path,params,token,method="POST"){
+ const url=new URL("https://graph.facebook.com/"+version+"/"+path);
+ const options={method,headers:{Authorization:"Bearer "+token},signal:AbortSignal.timeout(20000),redirect:"error"};
+ if(method==="GET"){for(const [k,v] of Object.entries(params))url.searchParams.set(k,String(v));}
+ else options.body=new URLSearchParams(Object.entries(params).map(([k,v])=>[k,String(v)]));
+ const response=await fetch(url,options), j=await response.json();
+ if(!response.ok||j.error)throw Error("Meta API: HTTP "+response.status+" code "+(Number(j.error?.code)||0));
+ return j;
+}
+async function runPublishing(name,args){
+ if(name==="preparar_publicacao"){
+  const {account_id,platform,format,caption,media_urls}=args;
+  if(typeof account_id!=="string"||!/^\d+$/.test(account_id)||!["instagram","facebook"].includes(platform)||!["image","carousel","reel","text"].includes(format)||typeof caption!=="string"||caption.length>2200||!Array.isArray(media_urls))throw Error("Dados inválidos");
+  const urls=media_urls.map(safeMedia);
+  if(format==="text"?(platform!=="facebook"||urls.length!==0||!caption.trim()):format==="carousel"?(platform!=="instagram"||urls.length<2||urls.length>10):urls.length!==1)throw Error("Formato ou quantidade inválida");
+  if(platform==="facebook"&&format==="reel")throw Error("Reels Facebook ainda não habilitados");
+  const page=(await pages()).find(p=>platform==="instagram"?p.instagram_business_account?.id===account_id:p.id===account_id);
+  if(!page)throw Error("Conta não autorizada");
+  const draft_id=random(), d={account_id,platform,format,caption,media_urls:urls,page_id:page.id,account:platform==="instagram"?page.instagram_business_account.username:page.name,state:"preview",exp:Date.now()+3600000};
+  put(drafts,draft_id,d);return {draft_id,...d,requires_approval:true};
+ }
+ const d=get(drafts,args.draft_id);if(!d)throw Error("Rascunho expirado ou inexistente");
+ if(name==="consultar_processamento"){
+  if(d.container&&d.state==="processing"){const token=await pageToken(d.page_id);const status=await writeGraph(d.container,{fields:"status_code"},token,"GET");return {draft_id:args.draft_id,state:d.state,...status};}
+  return {draft_id:args.draft_id,state:d.state,published_id:d.published_id||null};
+ }
+ if(args.confirm!==true)throw Error("Aprovação obrigatória");
+ if(!["preview","processing"].includes(d.state))throw Error("Rascunho já utilizado ou requer revisão");
+ if(!(await pages()).some(p=>p.id===d.page_id&&(d.platform==="facebook"?p.id===d.account_id:p.instagram_business_account?.id===d.account_id)))throw Error("Conta não autorizada");
+ const token=await pageToken(d.page_id);
+ if(!["preview","processing"].includes(d.state))throw Error("Operação em andamento");
+ d.state="busy";
+ try{
+  let result;
+  if(d.platform==="instagram"){
+   const create=async p=>{const r=await writeGraph(d.account_id+"/media",p,token);if(!r.id)throw Error("Contêiner indisponível");return r.id;};
+   if(!d.container){
+    if(d.format==="carousel"){const children=[];for(const image_url of d.media_urls)children.push(await create({image_url,is_carousel_item:true}));d.container=await create({media_type:"CAROUSEL",children:children.join(","),caption:d.caption});}
+    else d.container=await create(d.format==="reel"?{media_type:"REELS",video_url:d.media_urls[0],caption:d.caption,share_to_feed:true}:{image_url:d.media_urls[0],caption:d.caption});
+   }
+   const status=await writeGraph(d.container,{fields:"status_code"},token,"GET");
+   if(status.status_code==="IN_PROGRESS"){d.state="processing";return {state:d.state,draft_id:args.draft_id,notice:"Consulte o processamento antes de finalizar o mesmo rascunho."};}
+   if(status.status_code!=="FINISHED")throw Error("Contêiner não está pronto");
+   result=await writeGraph(d.account_id+"/media_publish",{creation_id:d.container},token);
+  }else result=await writeGraph(d.page_id+(d.format==="text"?"/feed":"/photos"),d.format==="text"?{message:d.caption}:{url:d.media_urls[0],caption:d.caption,published:true},token);
+  if(!result.id&&!result.post_id)throw Error("Resultado sem identificador");
+  d.state="published";d.published_id=result.post_id||result.id;return {state:d.state,id:d.published_id,account:d.account};
+ }catch(e){d.state="review_required";throw e;}
+}
+
+ tools.push(...integrations,...publishingTools);
 async function run(name,args){
+ if(publishingNames.has(name))return runPublishing(name,args);
  if(integrations.some(t=>t.name===name))return runIntegration(name,args);
- if(name==="consultar_status"){await graph("me",{fields:"id"});return {ok:true,meta:true,mode:"read_only"};}
+ if(name==="consultar_status"){await graph("me",{fields:"id"});return {ok:true,meta:true,mode:"read_publish"};}
  if(name==="listar_contas")return await pages();
  if(name==="listar_contas_anuncios")return (await graph("me/adaccounts",{fields:"id,name,account_status",limit:100})).data||[];
  const id=args?.account_id,limit=args?.limit??10;
@@ -155,14 +226,14 @@ createServer(async(req,res)=>{
   if(body.id===undefined){res.writeHead(202);return res.end();}
   let result;
   switch(body.method){
-   case "initialize":result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(body.params?.protocolVersion)?body.params.protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"nexora-social-mcp",version:"1.0.0"}};break;
+   case "initialize":result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(body.params?.protocolVersion)?body.params.protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"nexora-social-mcp",version:"1.1.0"}};break;
    case "ping":result={};break;
-   case "tools/list":result={tools:tools.map(t=>({...t,annotations:{readOnlyHint:true},securitySchemes:[{type:"oauth2",scopes:[scope]}],_meta:{securitySchemes:[{type:"oauth2",scopes:[scope]}]}}))};break;
+   case "tools/list":result={tools:tools.map(t=>({...t,annotations:{readOnlyHint:!publishingNames.has(t.name)||t.name==="consultar_processamento",destructiveHint:t.name==="publicar_conteudo",idempotentHint:!publishingNames.has(t.name)||t.name==="consultar_processamento",openWorldHint:true},securitySchemes:[{type:"oauth2",scopes:scope.split(" ")}],_meta:{securitySchemes:[{type:"oauth2",scopes:scope.split(" ")}]}}))};break;
    case "tools/call":{
     const name=body.params?.name;
     if(!tools.some(t=>t.name===name))return send(res,200,{jsonrpc:"2.0",id,error:{code:-32602,message:"Unknown tool"}});
     try{const value=await run(name,body.params?.arguments||{});result={content:[{type:"text",text:JSON.stringify(value)}]};}
-    catch(e){result={isError:true,content:[{type:"text",text:"Consulta falhou: "+(String(e.message).startsWith("Meta API:")?e.message:"Verifique a conta e a conexão.")}]};}break;
+    catch(e){result={isError:true,content:[{type:"text",text:"Operação falhou: "+(String(e.message).startsWith("Meta API:")?e.message:"Verifique os dados, a conta, o estado do rascunho e a conexão. Não repita publicações automaticamente.")}]};}break;
    }
    default:return send(res,200,{jsonrpc:"2.0",id,error:{code:-32601,message:"Method not found"}});
   }
