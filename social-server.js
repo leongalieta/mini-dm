@@ -18,7 +18,7 @@ const validClient=id=>typeof id==="string"&&/^[\w-]{43}\.[\w-]{43}$/.test(id)&&e
 function put(map,k,v){for(const [key,item] of map)if(item.exp<=Date.now())map.delete(key);if(map.size>=1000)throw Error("Capacity");map.set(k,v);}
 function get(map,k){const v=map.get(k);return v&&v.exp>Date.now()?v:null;}
 async function body(req){let s="";for await(const c of req){s+=c;if(Buffer.byteLength(s)>16384)throw Error("Too large");}return s;}
-function form(res,status,content){res.writeHead(status,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'","X-Content-Type-Options":"nosniff"});res.end(content);}
+function form(res,status,content){res.writeHead(status,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'","X-Content-Type-Options":"nosniff"});res.end(content);}
 const resourceDoc={resource,authorization_servers:[issuer],scopes_supported:scope.split(" "),bearer_methods_supported:["header"]};
 const authDoc={issuer,authorization_endpoint:issuer+"/oauth/authorize",token_endpoint:issuer+"/oauth/token",registration_endpoint:issuer+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code"],token_endpoint_auth_methods_supported:["none"],code_challenge_methods_supported:["S256"],scopes_supported:scope.split(" "),authorization_response_iss_parameter_supported:true};
 let failureCount=0, windowStart=0;
@@ -103,6 +103,66 @@ async function integrationJson(url,options={}){
  if(!response.ok)throw Error("Integration HTTP "+response.status);
  return response.json();
 }
+
+const wahaOrigin="http://waha-nexora.railway.internal:3000";
+async function wahaRequest(path,method="GET",data,raw=false){
+ if(!wahaReady()||process.env.WAHA_BASE_URL!==wahaOrigin)throw Error("WAHA not configured for private service");
+ const headers={"X-Api-Key":process.env.WAHA_API_KEY};
+ const options={method,headers,redirect:"error",signal:AbortSignal.timeout(15000)};
+ if(data!==undefined){headers["Content-Type"]="application/json";options.body=JSON.stringify(data);}
+ const response=await fetch(wahaOrigin+path,options);
+ if(!response.ok)throw Error("WAHA HTTP "+response.status);
+ return raw?response:response.json();
+}
+const panelSessions=new Map();
+const panelCookie="__Host-nexora_wa";
+function panelAuth(req){const m=(req.headers.cookie||"").match(/(?:^|;\s*)__Host-nexora_wa=([A-Za-z0-9_-]{43})(?:;|$)/);return m?get(panelSessions,hash(m[1])):null;}
+let panelFailures=0,panelWindow=0;
+function panelPage(res,status,content){return form(res,status,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WhatsApp · Nexora</title><style>body{background:#111;color:#fff;font:16px system-ui;max-width:420px;margin:8vh auto;padding:24px}h1{font-size:26px}p{line-height:1.5;color:#bbb}input,button,a{box-sizing:border-box;display:block;width:100%;padding:14px;margin:12px 0;border-radius:8px;border:1px solid #888}button,a{background:#fff;color:#111;text-align:center;font-weight:600;text-decoration:none}img{max-width:100%;background:white;padding:8px}</style><h1>Nexora · WhatsApp</h1>'+content+'</html>');}
+async function wahaPanel(req,res,path){
+ try{
+ if(!configured())return send(res,503,{error:"Configuration pending"});
+ if(req.method==="POST"&&req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
+ if(path==="/whatsapp/login"&&req.method==="POST"){
+  if(Date.now()-panelWindow>600000){panelWindow=Date.now();panelFailures=0;}
+  if(panelFailures>=10)return send(res,429,{error:"try_again_later"});
+  const q=new URLSearchParams(await body(req));
+  if(!equal(q.get("password")||"",process.env.MCP_ACCESS_TOKEN)){panelFailures++;return panelPage(res,403,'<p>Senha incorreta.</p><a href="/whatsapp">Voltar</a>');}
+  panelFailures=0;const key=random();put(panelSessions,hash(key),{csrf:random(),exp:Date.now()+900000});
+  res.writeHead(303,{Location:"/whatsapp","Set-Cookie":panelCookie+"="+key+"; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=900","Cache-Control":"no-store"});return res.end();
+ }
+ const auth=panelAuth(req);
+ if(!auth){
+  if(path!=="/whatsapp"||req.method!=="GET")return send(res,401,{error:"Unauthorized"});
+  return panelPage(res,200,'<p>Entre com a senha do MCP para vincular seu WhatsApp.</p><form method="post" action="/whatsapp/login"><label>Senha<input type="password" name="password" required autocomplete="current-password"></label><button>Entrar</button></form>');
+ }
+ const session=process.env.WAHA_SESSION;
+ if(session!=="default")return panelPage(res,503,'<p>Sessão privada não configurada.</p>');
+ if(path==="/whatsapp/start"&&req.method==="POST"){
+  const q=new URLSearchParams(await body(req));if(!equal(q.get("csrf")||"",auth.csrf))return send(res,403,{error:"access_denied"});
+  let status;try{status=await wahaRequest("/api/sessions/default");}catch(e){if(e.message!=="WAHA HTTP 404")throw e;}
+  if(!status)await wahaRequest("/api/sessions","POST",{name:"default",start:true});
+  else if(status.status==="STOPPED"||status.status==="FAILED")await wahaRequest("/api/sessions/default/start","POST",{});
+  res.writeHead(303,{Location:"/whatsapp","Cache-Control":"no-store"});return res.end();
+ }
+ if(path==="/whatsapp/qr"&&req.method==="GET"){
+  const status=await wahaRequest("/api/sessions/default");
+  if(status.status!=="SCAN_QR_CODE")return send(res,409,{error:"QR not ready"});
+  const response=await wahaRequest("/api/default/auth/qr?format=image","GET",undefined,true);
+  if(!(response.headers.get("content-type")||"").startsWith("image/png"))return send(res,502,{error:"Unexpected QR format"});
+  const bytes=Buffer.from(await response.arrayBuffer());if(bytes.length>1000000)return send(res,502,{error:"QR too large"});
+  res.writeHead(200,{"Content-Type":"image/png","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"});return res.end(bytes);
+ }
+ if(path==="/whatsapp"&&req.method==="GET"){
+  let status="NOT_CREATED";try{status=(await wahaRequest("/api/sessions/default")).status;}catch(e){if(e.message!=="WAHA HTTP 404")throw e;}
+  const known=["NOT_CREATED","STOPPED","FAILED","STARTING","SCAN_QR_CODE","WORKING"];if(!known.includes(status))status="UNKNOWN";
+  const start='<form method="post" action="/whatsapp/start"><input type="hidden" name="csrf" value="'+auth.csrf+'"><button>Iniciar sessão / gerar QR</button></form>';
+  return panelPage(res,200,'<p>Status: <strong>'+status+'</strong></p>'+(status==="WORKING"?'<p>WhatsApp conectado.</p>':status==="SCAN_QR_CODE"?'<img src="/whatsapp/qr" alt="QR Code do WhatsApp"><p>No celular: WhatsApp → Aparelhos conectados → Conectar aparelho.</p>':["NOT_CREATED","STOPPED","FAILED"].includes(status)?start:'<p>Aguarde a inicialização.</p>')+'<a href="/whatsapp">Atualizar status / QR</a>');
+ }
+ return send(res,404,{error:"Not found"});
+ }catch(e){console.log("[waha-panel] "+(/^WAHA HTTP \d+$/.test(e.message)?e.message:"connection or request failed"));return panelPage(res,502,'<p>WAHA indisponível. Aguarde e atualize a página.</p><a href="/whatsapp">Voltar</a>');}
+}
+
 async function googleToken(){
  if(!googleReady())throw Error("Google not configured");
  const result=await integrationJson("https://oauth2.googleapis.com/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",client_id:process.env.GOOGLE_CLIENT_ID,client_secret:process.env.GOOGLE_CLIENT_SECRET,refresh_token:process.env.GOOGLE_REFRESH_TOKEN})});
@@ -115,17 +175,7 @@ async function runIntegration(name,args){
   if(!wahaReady())throw Error("WAHA not configured");
   const session=process.env.WAHA_SESSION;
   if(!/^[\w.-]{1,80}$/.test(session))throw Error("Invalid session");
-  let base;
-  try{base=new URL(process.env.WAHA_BASE_URL||"https://waha.shardweb.app");}catch{throw Error("WAHA invalid base URL");}
-  if(base.hostname.endsWith(".railway.internal"))throw Error("WAHA private network across projects");
-  if(base.protocol!=="https:"||base.username||base.password||base.search||base.hash||base.port||base.hostname!=="waha.shardweb.app")throw Error("WAHA public HTTPS host needs verification");
-  const endpoint=new URL(base.pathname.replace(/\/$/,"")+"/api/sessions/"+encodeURIComponent(session),base.origin);
-  let result;
-  try{result=await integrationJson(endpoint,{headers:{"X-Api-Key":process.env.WAHA_API_KEY}});}catch(e){
-   if(/^Integration HTTP \d+$/.test(e.message))throw e;
-   const code=e.cause?.code;
-   throw Error("WAHA "+(code==="ENOTFOUND"||code==="EAI_AGAIN"?"DNS lookup failed":code==="ECONNREFUSED"?"connection refused":e.name==="TimeoutError"?"request timeout":"network or TLS failure"));
-  }
+  const result=await wahaRequest("/api/sessions/"+encodeURIComponent(session));
   return {name:result.name,status:result.status};
  }
  let url;
@@ -225,6 +275,7 @@ async function run(name,args){
 }
 createServer(async(req,res)=>{
  const url=new URL(req.url,issuer); const path=url.pathname;
+ if(path==="/whatsapp"||path.startsWith("/whatsapp/"))return wahaPanel(req,res,path);
  if(path.startsWith("/.well-known/")||path.startsWith("/oauth/"))return oauth(req,res,url);
  if(path==="/health"&&req.method==="GET")return send(res,200,{ok:true,service:"nexora-social-mcp",configured:configured()});
  if(path!=="/api/mcp"&&path!=="/mcp")return send(res,404,{error:"Not found"});
@@ -261,5 +312,5 @@ createServer(async(req,res)=>{
   const [p,a]=await Promise.all([pages(),graph("me/adaccounts",{fields:"id,name",limit:100})]);
   console.log("[mcp-ready] "+JSON.stringify({oauth:true,tools:tools.length,pages:p.map(x=>({name:x.name,instagram:x.instagram_business_account?.username})),ads:(a.data||[]).map(x=>x.name)}));
  }catch{console.log("[mcp-ready] Meta check failed");}
- try{const result=await runIntegration("waha_status",{});console.log("[waha-check] "+JSON.stringify({ok:true,status:result.status}));}catch(e){console.log("[waha-check] "+JSON.stringify({ok:false,reason:/^(Integration HTTP \d+|WAHA (not configured|invalid base URL|private network across projects|public HTTPS host needs verification|DNS lookup failed|connection refused|request timeout|network or TLS failure)|Invalid session)$/.test(e.message)?e.message:"WAHA configuration or connection unavailable"}));}
+ try{const result=await runIntegration("waha_status",{});console.log("[waha-check] "+JSON.stringify({ok:true,status:result.status}));}catch(e){console.log("[waha-check] "+JSON.stringify({ok:false,reason:/^(WAHA HTTP \d+|Integration HTTP \d+|WAHA (not configured|invalid base URL|private network across projects|public HTTPS host needs verification|DNS lookup failed|connection refused|request timeout|network or TLS failure)|Invalid session)$/.test(e.message)?e.message:"WAHA configuration or connection unavailable"}));}
 });
