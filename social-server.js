@@ -1,14 +1,66 @@
 import { createServer } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { timingSafeEqual, randomBytes, createHash, createHmac } from "node:crypto";
 const send=(res,status,obj)=>{res.writeHead(status,{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"});res.end(JSON.stringify(obj));};
 const version=process.env.META_API_VERSION||"v23.0";
 const configured=()=>!!(process.env.MCP_ACCESS_TOKEN&&process.env.META_ACCESS_TOKEN);
-function authorized(req){
- const secret=process.env.MCP_ACCESS_TOKEN;
- if(!secret)return false;
- const a=Buffer.from(req.headers.authorization||""),b=Buffer.from("Bearer "+secret);
- return a.length===b.length&&timingSafeEqual(a,b);
+
+const issuer="https://social-mcp-production-3e92b771.up.railway.app";
+const resource=issuer+"/api/mcp";
+const callback="https://chatgpt.com/connector_platform_oauth_redirect";
+const scope="social.read";
+const metadata=issuer+"/.well-known/oauth-protected-resource/api/mcp";
+const codes=new Map(), pending=new Map(), tokens=new Map();
+const random=()=>randomBytes(32).toString("base64url");
+const hash=s=>createHash("sha256").update(s).digest("base64url");
+const equal=(a,b)=>{const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&timingSafeEqual(x,y);};
+const sign=s=>createHmac("sha256",process.env.MCP_ACCESS_TOKEN).update(s).digest("base64url");
+const validClient=id=>typeof id==="string"&&/^[\w-]{43}\.[\w-]{43}$/.test(id)&&equal(id.split(".")[1],sign(id.split(".")[0]));
+function put(map,k,v){for(const [key,item] of map)if(item.exp<=Date.now())map.delete(key);if(map.size>=1000)throw Error("Capacity");map.set(k,v);}
+function get(map,k){const v=map.get(k);return v&&v.exp>Date.now()?v:null;}
+async function body(req){let s="";for await(const c of req){s+=c;if(Buffer.byteLength(s)>16384)throw Error("Too large");}return s;}
+function form(res,status,content){res.writeHead(status,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'","X-Content-Type-Options":"nosniff"});res.end(content);}
+const resourceDoc={resource,authorization_servers:[issuer],scopes_supported:[scope],bearer_methods_supported:["header"]};
+const authDoc={issuer,authorization_endpoint:issuer+"/oauth/authorize",token_endpoint:issuer+"/oauth/token",registration_endpoint:issuer+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code"],token_endpoint_auth_methods_supported:["none"],code_challenge_methods_supported:["S256"],scopes_supported:[scope],authorization_response_iss_parameter_supported:true};
+let failureCount=0, windowStart=0;
+async function oauth(req,res,url){
+ const path=url.pathname;
+ if(req.method==="GET"&&["/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/api/mcp","/.well-known/oauth-protected-resource/mcp"].includes(path))return send(res,200,resourceDoc);
+ if(req.method==="GET"&&["/.well-known/oauth-authorization-server","/.well-known/openid-configuration"].includes(path))return send(res,200,authDoc);
+ if(!path.startsWith("/oauth/"))return false;
+ if(!configured())return send(res,503,{error:"temporarily_unavailable"});
+ try{
+ if(path==="/oauth/register"&&req.method==="POST"){
+  const j=JSON.parse(await body(req));
+  if(!Array.isArray(j.redirect_uris)||j.redirect_uris.length!==1||j.redirect_uris[0]!==callback||(j.token_endpoint_auth_method&&j.token_endpoint_auth_method!=="none"))return send(res,400,{error:"invalid_client_metadata"});
+  const n=random();return send(res,201,{client_id:n+"."+sign(n),redirect_uris:[callback],token_endpoint_auth_method:"none",grant_types:["authorization_code"],response_types:["code"],scope});
+ }
+ if(path==="/oauth/authorize"&&req.method==="GET"){
+  const q=url.searchParams,client=q.get("client_id"),redirect=q.get("redirect_uri"),challenge=q.get("code_challenge"),state=q.get("state"),aud=q.get("resource")||resource;
+  if(!validClient(client)||redirect!==callback||q.get("response_type")!=="code"||q.get("code_challenge_method")!=="S256"||!challenge||! /^[\w-]{43}$/.test(challenge)||aud!==resource||!state||state.length>2048||(q.get("scope")&&q.get("scope")!==scope))return send(res,400,{error:"invalid_request"});
+  const tx=random();put(pending,tx,{client,redirect,challenge,state,aud,exp:Date.now()+300000});
+  return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas contas da Meta. Acesso somente de leitura.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
+ }
+ if(path==="/oauth/authorize"&&req.method==="POST"){
+  if(req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
+  const q=new URLSearchParams(await body(req)),tx=q.get("tx"),p=get(pending,tx);
+  if(!p)return send(res,400,{error:"expired_request"});
+  if(Date.now()-windowStart>600000){windowStart=Date.now();failureCount=0;}
+  if(failureCount>=10)return send(res,429,{error:"try_again_later"});
+  if(!equal(q.get("password")||"",process.env.MCP_ACCESS_TOKEN)){failureCount++;return form(res,403,"<h1>Senha incorreta</h1><p>Volte e tente novamente.</p>");}
+  failureCount=0;pending.delete(tx);const code=random();put(codes,hash(code),{...p,exp:Date.now()+60000});
+  const dest=new URL(p.redirect);dest.searchParams.set("code",code);dest.searchParams.set("state",p.state);dest.searchParams.set("iss",issuer);
+  res.writeHead(303,{Location:dest.toString(),"Cache-Control":"no-store","Referrer-Policy":"no-referrer"});return res.end();
+ }
+ if(path==="/oauth/token"&&req.method==="POST"){
+  const q=new URLSearchParams(await body(req)),key=hash(q.get("code")||""),p=get(codes,key),verifier=q.get("code_verifier")||"";
+  if(q.get("grant_type")!=="authorization_code"||!p||!validClient(q.get("client_id"))||q.get("client_id")!==p.client||q.get("redirect_uri")!==p.redirect||(q.get("resource")||resource)!==p.aud||! /^[A-Za-z0-9._~-]{43,128}$/.test(verifier)||!equal(hash(verifier),p.challenge))return send(res,400,{error:"invalid_grant"});
+  codes.delete(key);const token=random();put(tokens,hash(token),{aud:p.aud,scope,exp:Date.now()+28800000});return send(res,200,{access_token:token,token_type:"Bearer",expires_in:28800,scope});
+ }
+ return send(res,404,{error:"not_found"});
+ }catch{return send(res,400,{error:"invalid_request"});}
 }
+function oauthAuthorized(req){const h=req.headers.authorization||"";if(!h.startsWith("Bearer "))return false;const t=get(tokens,hash(h.slice(7)));return !!t&&t.aud===resource&&t.scope===scope;}
+
 async function graph(path,params={}){
  if(!/^v\d+\.\d+$/.test(version))throw new Error("Invalid API version");
  const url=new URL("https://graph.facebook.com/"+version+"/"+path);
@@ -41,11 +93,12 @@ async function run(name,args){
  throw new Error("Unknown tool or unauthorized account");
 }
 createServer(async(req,res)=>{
- const path=new URL(req.url,"http://localhost").pathname;
+ const url=new URL(req.url,issuer); const path=url.pathname;
+ if(path.startsWith("/.well-known/")||path.startsWith("/oauth/"))return oauth(req,res,url);
  if(path==="/health"&&req.method==="GET")return send(res,200,{ok:true,service:"nexora-social-mcp",configured:configured()});
  if(path!=="/api/mcp"&&path!=="/mcp")return send(res,404,{error:"Not found"});
  if(!configured())return send(res,503,{error:"Configuration pending"});
- if(!authorized(req)){res.setHeader("WWW-Authenticate","Bearer");return send(res,401,{error:"Unauthorized"});}
+ if(!oauthAuthorized(req)){res.setHeader("WWW-Authenticate",`Bearer resource_metadata="${metadata}", scope="${scope}"`);return send(res,401,{error:"Unauthorized"});}
  if(req.method!=="POST"){res.setHeader("Allow","POST");return send(res,405,{error:"Method not allowed"});}
  let id=null;
  try{
@@ -57,7 +110,7 @@ createServer(async(req,res)=>{
   switch(body.method){
    case "initialize":result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(body.params?.protocolVersion)?body.params.protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"nexora-social-mcp",version:"1.0.0"}};break;
    case "ping":result={};break;
-   case "tools/list":result={tools};break;
+   case "tools/list":result={tools:tools.map(t=>({...t,annotations:{readOnlyHint:true},securitySchemes:[{type:"oauth2",scopes:[scope]}],_meta:{securitySchemes:[{type:"oauth2",scopes:[scope]}]}}))};break;
    case "tools/call":{
     const name=body.params?.name;
     if(!tools.some(t=>t.name===name))return send(res,200,{jsonrpc:"2.0",id,error:{code:-32602,message:"Unknown tool"}});
@@ -72,6 +125,6 @@ createServer(async(req,res)=>{
  if(!configured())return;
  try{
   const [p,a]=await Promise.all([pages(),graph("me/adaccounts",{fields:"id,name",limit:100})]);
-  console.log("[mcp-ready] "+JSON.stringify({tools:tools.length,pages:p.map(x=>({name:x.name,instagram:x.instagram_business_account?.username})),ads:(a.data||[]).map(x=>x.name)}));
+  console.log("[mcp-ready] "+JSON.stringify({oauth:true,tools:tools.length,pages:p.map(x=>({name:x.name,instagram:x.instagram_business_account?.username})),ads:(a.data||[]).map(x=>x.name)}));
  }catch{console.log("[mcp-ready] Meta check failed");}
 });
