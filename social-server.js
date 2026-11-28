@@ -115,7 +115,17 @@ async function runIntegration(name,args){
   if(!wahaReady())throw Error("WAHA not configured");
   const session=process.env.WAHA_SESSION;
   if(!/^[\w.-]{1,80}$/.test(session))throw Error("Invalid session");
-  const result=await integrationJson("https://waha.shardweb.app/api/sessions/"+encodeURIComponent(session),{headers:{"X-Api-Key":process.env.WAHA_API_KEY}});
+  let base;
+  try{base=new URL(process.env.WAHA_BASE_URL||"https://waha.shardweb.app");}catch{throw Error("WAHA invalid base URL");}
+  if(base.hostname.endsWith(".railway.internal"))throw Error("WAHA private network across projects");
+  if(base.protocol!=="https:"||base.username||base.password||base.search||base.hash||base.port||base.hostname!=="waha.shardweb.app")throw Error("WAHA public HTTPS host needs verification");
+  const endpoint=new URL(base.pathname.replace(/\/$/,"")+"/api/sessions/"+encodeURIComponent(session),base.origin);
+  let result;
+  try{result=await integrationJson(endpoint,{headers:{"X-Api-Key":process.env.WAHA_API_KEY}});}catch(e){
+   if(/^Integration HTTP \d+$/.test(e.message))throw e;
+   const code=e.cause?.code;
+   throw Error("WAHA "+(code==="ENOTFOUND"||code==="EAI_AGAIN"?"DNS lookup failed":code==="ECONNREFUSED"?"connection refused":e.name==="TimeoutError"?"request timeout":"network or TLS failure"));
+  }
   return {name:result.name,status:result.status};
  }
  let url;
@@ -251,5 +261,5 @@ createServer(async(req,res)=>{
   const [p,a]=await Promise.all([pages(),graph("me/adaccounts",{fields:"id,name",limit:100})]);
   console.log("[mcp-ready] "+JSON.stringify({oauth:true,tools:tools.length,pages:p.map(x=>({name:x.name,instagram:x.instagram_business_account?.username})),ads:(a.data||[]).map(x=>x.name)}));
  }catch{console.log("[mcp-ready] Meta check failed");}
- try{const result=await runIntegration("waha_status",{});console.log("[waha-check] "+JSON.stringify({ok:true,status:result.status}));}catch(e){console.log("[waha-check] "+JSON.stringify({ok:false,reason:/^Integration HTTP \d+$/.test(e.message)?e.message:"WAHA configuration or connection unavailable"}));}
+ try{const result=await runIntegration("waha_status",{});console.log("[waha-check] "+JSON.stringify({ok:true,status:result.status}));}catch(e){console.log("[waha-check] "+JSON.stringify({ok:false,reason:/^(Integration HTTP \d+|WAHA (not configured|invalid base URL|private network across projects|public HTTPS host needs verification|DNS lookup failed|connection refused|request timeout|network or TLS failure)|Invalid session)$/.test(e.message)?e.message:"WAHA configuration or connection unavailable"}));}
 });
