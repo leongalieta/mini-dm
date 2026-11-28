@@ -21,3 +21,33 @@ createServer(async(req,res)=>{
     await handler(req,res);
   }catch{if(!res.headersSent)send(res,400,{error:"Request failed"});else res.end();}
 }).listen(Number(process.env.PORT||8080),"0.0.0.0");
+
+
+// Read-only startup diagnostic. Never log tokens, asset IDs, names or raw API errors.
+async function diagnoseMeta(){
+ const token=process.env.META_ACCESS_TOKEN;
+ if(!token){console.log("[meta-diagnostic] missing token");return;}
+ const version=process.env.META_API_VERSION||"v23.0";
+ if(!/^v\d+\.\d+$/.test(version))return;
+ async function check(path,params={}){
+  try{
+   const url=new URL("https://graph.facebook.com/"+version+"/"+path);
+   for(const [k,v] of Object.entries(params))url.searchParams.set(k,v);
+   const r=await fetch(url,{headers:{Authorization:"Bearer "+token},signal:AbortSignal.timeout(12000)});
+   const j=await r.json();
+   if(!r.ok||j.error)return {ok:false,http:r.status,code:Number(j.error?.code)||null,subcode:Number(j.error?.error_subcode)||null};
+   return {ok:true,data:j};
+  }catch{return {ok:false,error:"network_or_timeout"};}
+ }
+ const summary=x=>x.ok?{ok:true,count:Array.isArray(x.data.data)?x.data.data.length:undefined,more:!!x.data.paging?.next}:x;
+ const me=await check("me",{fields:"id"});
+ const permissions=await check("me/permissions",{limit:"100"});
+ const [pages,businesses,ads]=await Promise.all([check("me/accounts",{fields:"id,instagram_business_account{id}",limit:"100"}),check("me/businesses",{fields:"id",limit:"100"}),check("me/adaccounts",{fields:"id",limit:"100"})]);
+ const ids=businesses.ok?businesses.data.data?.map(x=>x.id).filter(x=>/^\d+$/.test(x)).slice(0,20)||[]:[];
+ const wa=await Promise.all(ids.map(id=>check(id+"/owned_whatsapp_business_accounts",{fields:"id",limit:"100"})));
+ const igId=process.env.INSTAGRAM_BUSINESS_ID||process.env.IG_USER_ID;
+ const ig=igId&&/^\d+$/.test(igId)?await check(igId,{fields:"id,username"}):null;
+ const result={identity:summary(me),permissions:permissions.ok?{ok:true,granted:permissions.data.data?.filter(p=>p.status==="granted").map(p=>p.permission).filter(p=>typeof p==="string"&&/^[a-z_]+$/.test(p))||[]}:summary(permissions),pages:summary(pages),instagramLinked:pages.ok?pages.data.data?.filter(p=>p.instagram_business_account?.id).length:null,instagramDirect:ig?summary(ig):null,businesses:summary(businesses),ads:summary(ads),whatsapp:wa.map(summary)};
+ console.log("[meta-diagnostic] "+JSON.stringify(result));
+}
+void diagnoseMeta().catch(()=>console.log("[meta-diagnostic] unexpected failure"));
