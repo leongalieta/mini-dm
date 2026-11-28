@@ -60,7 +60,7 @@ async function oauth(req,res,url){
  if(path==="/oauth/token"&&req.method==="POST"){
   const q=new URLSearchParams(await body(req)),key=hash(q.get("code")||""),p=get(codes,key),verifier=q.get("code_verifier")||"";
   if(q.get("grant_type")!=="authorization_code"||!p||!validClient(q.get("client_id"))||q.get("client_id")!==p.client||q.get("redirect_uri")!==p.redirect||(q.get("resource")||resource)!==p.aud||! /^[A-Za-z0-9._~-]{43,128}$/.test(verifier)||!equal(hash(verifier),p.challenge))return send(res,400,{error:"invalid_grant"});
-  codes.delete(key);const token=random();put(tokens,hash(token),{aud:p.aud,scope:p.granted,exp:Date.now()+28800000});return send(res,200,{access_token:token,token_type:"Bearer",expires_in:28800,scope:p.granted});
+  console.log("[oauth-granted] "+p.granted);codes.delete(key);const token=random();put(tokens,hash(token),{aud:p.aud,scope:p.granted,exp:Date.now()+28800000});return send(res,200,{access_token:token,token_type:"Bearer",expires_in:28800,scope:p.granted});
  }
  return send(res,404,{error:"not_found"});
  }catch{return send(res,400,{error:"invalid_request"});}
@@ -317,7 +317,7 @@ createServer(async(req,res)=>{
  if(path!=="/api/mcp"&&path!=="/mcp")return send(res,404,{error:"Not found"});
  if(!configured())return send(res,503,{error:"Configuration pending"});
  const auth=oauthAuthorized(req);
- if(!auth){res.setHeader("WWW-Authenticate",`Bearer resource_metadata="${metadata}", scope="social.read"`);return send(res,401,{error:"Unauthorized"});}
+ if(!auth){res.setHeader("WWW-Authenticate",`Bearer resource_metadata="${metadata}", scope="${scope}"`);return send(res,401,{error:"Unauthorized"});}
  if(req.method!=="POST"){res.setHeader("Allow","POST");return send(res,405,{error:"Method not allowed"});}
  const requiredScopes=t=>t.name==="waha_enviar_texto"?["whatsapp.send"]:publishingNames.has(t.name)&&t.name!=="consultar_processamento"?["social.publish"]:["social.read"];
  const permitted=t=>requiredScopes(t).every(x=>auth.scope.split(" ").includes(x));
@@ -329,12 +329,18 @@ createServer(async(req,res)=>{
   if(body.id===undefined){res.writeHead(202);return res.end();}
   let result;
   switch(body.method){
-   case "initialize":result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(body.params?.protocolVersion)?body.params.protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"nexora-social-mcp",version:"1.2.0"}};break;
+   case "initialize":result={protocolVersion:["2025-03-26","2025-06-18","2025-11-25"].includes(body.params?.protocolVersion)?body.params.protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"nexora-social-mcp",version:"1.2.1"}};break;
    case "ping":result={};break;
-   case "tools/list":result={tools:tools.filter(permitted).map(t=>({...t,annotations:{readOnlyHint:t.name!=="waha_enviar_texto"&&(!publishingNames.has(t.name)||t.name==="consultar_processamento"),destructiveHint:t.name==="publicar_conteudo",idempotentHint:t.name!=="waha_enviar_texto"&&(!publishingNames.has(t.name)||t.name==="consultar_processamento"),openWorldHint:true},securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}],_meta:{securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}]}}))};break;
+   case "tools/list":result={tools:tools.map(t=>({...t,annotations:{readOnlyHint:t.name!=="waha_enviar_texto"&&(!publishingNames.has(t.name)||t.name==="consultar_processamento"),destructiveHint:t.name==="publicar_conteudo",idempotentHint:t.name!=="waha_enviar_texto"&&(!publishingNames.has(t.name)||t.name==="consultar_processamento"),openWorldHint:true},securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}],_meta:{securitySchemes:[{type:"oauth2",scopes:requiredScopes(t)}]}}))};break;
    case "tools/call":{
     const name=body.params?.name;
-    if(!tools.some(t=>t.name===name&&permitted(t)))return send(res,200,{jsonrpc:"2.0",id,error:{code:-32602,message:"Unknown tool"}});
+    const target=tools.find(t=>t.name===name);
+    if(!target)return send(res,200,{jsonrpc:"2.0",id,error:{code:-32602,message:"Unknown tool"}});
+    if(!permitted(target)){
+     const needed=requiredScopes(target).join(" ");
+     res.setHeader("WWW-Authenticate",`Bearer error="insufficient_scope", resource_metadata="${metadata}", scope="${needed}"`);
+     return send(res,200,{jsonrpc:"2.0",id,result:{isError:true,content:[{type:"text",text:"Autorização adicional necessária para esta ferramenta. Nenhuma ação executada."}],_meta:{"mcp/www_authenticate":[`Bearer error="insufficient_scope", resource_metadata="${metadata}", scope="${needed}"`]}}});
+    }
     try{const value=await run(name,body.params?.arguments||{});result={content:[{type:"text",text:JSON.stringify(value)}]};}
     catch(e){result={isError:true,content:[{type:"text",text:"Operação falhou: "+(String(e.message).startsWith("Meta API:")?e.message:"Verifique os dados, a conta, o estado do rascunho e a conexão. Não repita publicações automaticamente.")}]};}break;
    }
