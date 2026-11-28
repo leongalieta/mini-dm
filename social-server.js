@@ -122,10 +122,13 @@ async function sendWahaText(args){
  if(session!=="default")throw Error("WAHA session not configured");
  const status=await wahaRequest("/api/sessions/default");
  if(status.status!=="WORKING")throw Error("WAHA session not working");
- const key=hash(args.phone+"\n"+args.text);
+ const contact=await wahaRequest("/api/contacts/check-exists?"+new URLSearchParams({phone:args.phone,session}));
+ if(contact.numberExists!==true||typeof contact.chatId!=="string"||!/^\d+@(c\.us|lid)$/.test(contact.chatId))throw Error("WAHA recipient not resolved");
+ const chatId=contact.chatId;
+ const key=hash(chatId+"\n"+args.text);
  if(get(recentWahaSends,key))throw Error("Duplicate or uncertain send; review WhatsApp before retrying");
  put(recentWahaSends,key,{exp:Date.now()+600000});
- const result=await wahaRequest("/api/sendText","POST",{session,chatId:args.phone+"@c.us",text:args.text});
+ const result=await wahaRequest("/api/sendText","POST",{session,chatId,text:args.text});
  if(!result?.id)throw Error("WAHA send outcome uncertain");
  console.log("[waha-send] accepted");
  return {ok:true,status:"accepted",id:typeof result.id==="string"?result.id:result.id._serialized||null};
