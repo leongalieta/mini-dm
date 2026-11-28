@@ -114,7 +114,7 @@ async function wahaRequest(path,method="GET",data,raw=false){
  if(!response.ok)throw Error("WAHA HTTP "+response.status);
  return raw?response:response.json();
 }
-const panelSessions=new Map();
+const panelSessions=new Map(), panelLoginChallenges=new Map();
 const panelCookie="__Host-nexora_wa";
 function panelAuth(req){const m=(req.headers.cookie||"").match(/(?:^|;\s*)__Host-nexora_wa=([A-Za-z0-9_-]{43})(?:;|$)/);return m?get(panelSessions,hash(m[1])):null;}
 let panelFailures=0,panelWindow=0;
@@ -122,11 +122,14 @@ function panelPage(res,status,content){return form(res,status,'<!doctype html><h
 async function wahaPanel(req,res,path){
  try{
  if(!configured())return send(res,503,{error:"Configuration pending"});
- if(req.method==="POST"&&req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
+ if(req.method==="POST"&&((req.headers.origin&&req.headers.origin!=="null"&&req.headers.origin!==issuer)||req.headers["sec-fetch-site"]==="cross-site"))return send(res,403,{error:"access_denied"});
  if(path==="/whatsapp/login"&&req.method==="POST"){
   if(Date.now()-panelWindow>600000){panelWindow=Date.now();panelFailures=0;}
   if(panelFailures>=10)return send(res,429,{error:"try_again_later"});
   const q=new URLSearchParams(await body(req));
+  const challenge=q.get("challenge");
+  if(!get(panelLoginChallenges,challenge))return panelPage(res,403,'<p>Solicitação expirada. Abra o painel novamente.</p><a href="/whatsapp">Voltar</a>');
+  panelLoginChallenges.delete(challenge);
   if(!equal(q.get("password")||"",process.env.MCP_ACCESS_TOKEN)){panelFailures++;return panelPage(res,403,'<p>Senha incorreta.</p><a href="/whatsapp">Voltar</a>');}
   panelFailures=0;const key=random();put(panelSessions,hash(key),{csrf:random(),exp:Date.now()+900000});
   res.writeHead(303,{Location:"/whatsapp","Set-Cookie":panelCookie+"="+key+"; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=900","Cache-Control":"no-store"});return res.end();
@@ -134,7 +137,8 @@ async function wahaPanel(req,res,path){
  const auth=panelAuth(req);
  if(!auth){
   if(path!=="/whatsapp"||req.method!=="GET")return send(res,401,{error:"Unauthorized"});
-  return panelPage(res,200,'<p>Entre com a senha do MCP para vincular seu WhatsApp.</p><form method="post" action="/whatsapp/login"><label>Senha<input type="password" name="password" required autocomplete="current-password"></label><button>Entrar</button></form>');
+  const challenge=random();put(panelLoginChallenges,challenge,{exp:Date.now()+300000});
+  return panelPage(res,200,'<p>Entre com a senha do MCP para vincular seu WhatsApp.</p><form method="post" action="/whatsapp/login"><input type="hidden" name="challenge" value="'+challenge+'"><label>Senha<input type="password" name="password" required autocomplete="current-password"></label><button>Entrar</button></form>');
  }
  const session=process.env.WAHA_SESSION;
  if(session!=="default")return panelPage(res,503,'<p>Sessão privada não configurada.</p>');
