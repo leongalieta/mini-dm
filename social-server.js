@@ -38,7 +38,7 @@ async function oauth(req,res,url){
   const q=url.searchParams,client=q.get("client_id"),redirect=q.get("redirect_uri"),challenge=q.get("code_challenge"),state=q.get("state"),aud=q.get("resource")||resource;
   if(!validClient(client)||redirect!==callback||q.get("response_type")!=="code"||q.get("code_challenge_method")!=="S256"||!challenge||! /^[\w-]{43}$/.test(challenge)||aud!==resource||!state||state.length>2048||(q.get("scope")&&q.get("scope")!==scope))return send(res,400,{error:"invalid_request"});
   const tx=random();put(pending,tx,{client,redirect,challenge,state,aud,exp:Date.now()+300000});
-  return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas contas da Meta. Acesso somente de leitura.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
+  return form(res,200,'<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nexora Social</title><style>body{background:#111;color:white;font:16px system-ui;max-width:420px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin-top:12px;border-radius:8px;border:1px solid #888}button{background:white;color:black;font-weight:bold}</style><h1>Nexora Social</h1><p>Autorize o ChatGPT a consultar suas integrações Nexora configuradas. Acesso somente de leitura.</p><form method="post" action="/oauth/authorize"><input type="hidden" name="tx" value="'+tx+'"><label>Senha de acesso MCP<input type="password" name="password" required autocomplete="current-password"></label><button>Autorizar acesso</button></form></html>');
  }
  if(path==="/oauth/authorize"&&req.method==="POST"){
   if(req.headers.origin && req.headers.origin!=="null" && req.headers.origin!==issuer)return send(res,403,{error:"access_denied"});
@@ -84,7 +84,51 @@ const tools=[
  {name:"listar_publicacoes_instagram",description:"Consulta publicações de um perfil Instagram autorizado.",inputSchema:accountSchema},
  {name:"listar_publicacoes_facebook",description:"Consulta publicações de uma página Facebook autorizada.",inputSchema:accountSchema}
 ];
+
+const integrations=[
+ {name:"consultar_integracoes",description:"Mostra quais integrações estão configuradas, sem revelar credenciais.",inputSchema:empty},
+ {name:"waha_status",description:"Consulta o estado da sessão WAHA existente, sem enviar mensagens.",inputSchema:empty},
+ {name:"google_listar_arquivos",description:"Lista arquivos do Drive autorizados, somente leitura.",inputSchema:empty},
+ {name:"google_listar_agendas",description:"Lista agendas autorizadas, somente leitura.",inputSchema:empty},
+ {name:"google_listar_emails",description:"Lista identificadores de mensagens recentes do Gmail autorizado.",inputSchema:empty},
+ {name:"google_ler_planilha",description:"Lê um intervalo de uma planilha autorizada.",inputSchema:{type:"object",properties:{spreadsheet_id:{type:"string"},range:{type:"string"}},required:["spreadsheet_id","range"],additionalProperties:false}}
+];
+const googleReady=()=>!!(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET&&process.env.GOOGLE_REFRESH_TOKEN);
+const wahaReady=()=>!!(process.env.WAHA_API_KEY&&process.env.WAHA_SESSION);
+async function integrationJson(url,options={}){
+ const response=await fetch(url,{...options,redirect:"error",signal:AbortSignal.timeout(15000)});
+ if(!response.ok)throw Error("Integration HTTP "+response.status);
+ return response.json();
+}
+async function googleToken(){
+ if(!googleReady())throw Error("Google not configured");
+ const result=await integrationJson("https://oauth2.googleapis.com/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({grant_type:"refresh_token",client_id:process.env.GOOGLE_CLIENT_ID,client_secret:process.env.GOOGLE_CLIENT_SECRET,refresh_token:process.env.GOOGLE_REFRESH_TOKEN})});
+ if(typeof result.access_token!=="string")throw Error("Google token unavailable");
+ return result.access_token;
+}
+async function runIntegration(name,args){
+ if(name==="consultar_integracoes")return {meta:!!process.env.META_ACCESS_TOKEN,google:googleReady(),waha:wahaReady(),mode:"read_only"};
+ if(name==="waha_status"){
+  if(!wahaReady())throw Error("WAHA not configured");
+  const session=process.env.WAHA_SESSION;
+  if(!/^[\w.-]{1,80}$/.test(session))throw Error("Invalid session");
+  const result=await integrationJson("https://waha.shardweb.app/api/sessions/"+encodeURIComponent(session),{headers:{"X-Api-Key":process.env.WAHA_API_KEY}});
+  return {name:result.name,status:result.status};
+ }
+ let url;
+ if(name==="google_listar_arquivos")url="https://www.googleapis.com/drive/v3/files?pageSize=20&fields=nextPageToken,files(id,name,mimeType,modifiedTime)&q=trashed%20%3D%20false";
+ else if(name==="google_listar_agendas")url="https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=20";
+ else if(name==="google_listar_emails")url="https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=20";
+ else if(name==="google_ler_planilha"){
+  if(typeof args.spreadsheet_id!=="string"||!/^[\w-]{10,200}$/.test(args.spreadsheet_id)||typeof args.range!=="string"||args.range.length>150)throw Error("Invalid range");
+  url="https://sheets.googleapis.com/v4/spreadsheets/"+encodeURIComponent(args.spreadsheet_id)+"/values/"+encodeURIComponent(args.range);
+ }else throw Error("Unknown integration");
+ return integrationJson(url,{headers:{Authorization:"Bearer "+await googleToken()}});
+}
+
+ tools.push(...integrations);
 async function run(name,args){
+ if(integrations.some(t=>t.name===name))return runIntegration(name,args);
  if(name==="consultar_status"){await graph("me",{fields:"id"});return {ok:true,meta:true,mode:"read_only"};}
  if(name==="listar_contas")return await pages();
  if(name==="listar_contas_anuncios")return (await graph("me/adaccounts",{fields:"id,name,account_status",limit:100})).data||[];
