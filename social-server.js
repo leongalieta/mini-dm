@@ -9,18 +9,37 @@ const resource=issuer+"/api/mcp";
 const callback="https://chatgpt.com/connector_platform_oauth_redirect";
 const scope="social.read social.publish whatsapp.send";
 const metadata=issuer+"/.well-known/oauth-protected-resource/api/mcp";
-const codes=new Map(), pending=new Map(), tokens=new Map();
+const codes=new Map(), pending=new Map();
 const random=()=>randomBytes(32).toString("base64url");
 const hash=s=>createHash("sha256").update(s).digest("base64url");
 const equal=(a,b)=>{const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&timingSafeEqual(x,y);};
 const sign=s=>createHmac("sha256",process.env.MCP_ACCESS_TOKEN).update(s).digest("base64url");
+// Domain-separated signed credentials survive service restarts. Refresh grants have a fixed absolute lifetime.
+const accessLifetime=8*60*60, refreshLifetime=30*24*60*60;
+function issueCredential(kind,claims,exp){
+ const data=Buffer.from(JSON.stringify({...claims,kind,exp,jti:random()})).toString("base64url");
+ return data+"."+sign("oauth-credential-v2:"+data);
+}
+function readCredential(raw,kind){
+ if(typeof raw!=="string"||raw.length>4096||! /^[\w-]+\.[\w-]{43}$/.test(raw))return null;
+ const [data,signature]=raw.split(".");
+ if(!equal(signature,sign("oauth-credential-v2:"+data)))return null;
+ try{const t=JSON.parse(Buffer.from(data,"base64url").toString("utf8"));
+ return t.kind===kind&&t.aud===resource&&validClient(t.client)&&Number.isFinite(t.exp)&&t.exp>Date.now()&&typeof t.scope==="string"&&t.scope.split(" ").every(x=>scope.split(" ").includes(x))?t:null;}catch{return null;}
+}
+function tokenResponse(claims,refreshExp){
+ const remaining=Math.floor((refreshExp-Date.now())/1000);
+ const lifetime=Math.min(accessLifetime,remaining);
+ if(lifetime<=0)return null;
+ return {access_token:issueCredential("access",claims,Date.now()+lifetime*1000),token_type:"Bearer",expires_in:lifetime,scope:claims.scope,refresh_token:issueCredential("refresh",claims,refreshExp)};
+}
 const validClient=id=>typeof id==="string"&&/^[\w-]{43}\.[\w-]{43}$/.test(id)&&equal(id.split(".")[1],sign(id.split(".")[0]));
 function put(map,k,v){for(const [key,item] of map)if(item.exp<=Date.now())map.delete(key);if(map.size>=1000)throw Error("Capacity");map.set(k,v);}
 function get(map,k){const v=map.get(k);return v&&v.exp>Date.now()?v:null;}
 async function body(req){let s="";for await(const c of req){s+=c;if(Buffer.byteLength(s)>16384)throw Error("Too large");}return s;}
 function form(res,status,content){res.writeHead(status,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'","X-Content-Type-Options":"nosniff"});res.end(content);}
 const resourceDoc={resource,authorization_servers:[issuer],scopes_supported:scope.split(" "),bearer_methods_supported:["header"]};
-const authDoc={issuer,authorization_endpoint:issuer+"/oauth/authorize",token_endpoint:issuer+"/oauth/token",registration_endpoint:issuer+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code"],token_endpoint_auth_methods_supported:["none"],code_challenge_methods_supported:["S256"],scopes_supported:scope.split(" "),authorization_response_iss_parameter_supported:true};
+const authDoc={issuer,authorization_endpoint:issuer+"/oauth/authorize",token_endpoint:issuer+"/oauth/token",registration_endpoint:issuer+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code","refresh_token"],token_endpoint_auth_methods_supported:["none"],code_challenge_methods_supported:["S256"],scopes_supported:scope.split(" "),authorization_response_iss_parameter_supported:true};
 let failureCount=0, windowStart=0;
 async function oauth(req,res,url){
  const path=url.pathname;
@@ -32,7 +51,7 @@ async function oauth(req,res,url){
  if(path==="/oauth/register"&&req.method==="POST"){
   const j=JSON.parse(await body(req));
   if(!Array.isArray(j.redirect_uris)||j.redirect_uris.length!==1||j.redirect_uris[0]!==callback||(j.token_endpoint_auth_method&&j.token_endpoint_auth_method!=="none"))return send(res,400,{error:"invalid_client_metadata"});
-  const n=random();return send(res,201,{client_id:n+"."+sign(n),redirect_uris:[callback],token_endpoint_auth_method:"none",grant_types:["authorization_code"],response_types:["code"],scope});
+  const n=random();return send(res,201,{client_id:n+"."+sign(n),redirect_uris:[callback],token_endpoint_auth_method:"none",grant_types:["authorization_code","refresh_token"],response_types:["code"],scope});
  }
  if(path==="/oauth/authorize"&&req.method==="GET"){
   const q=url.searchParams,client=q.get("client_id"),redirect=q.get("redirect_uri"),challenge=q.get("code_challenge"),state=q.get("state"),aud=q.get("resource")||resource;
@@ -58,14 +77,24 @@ async function oauth(req,res,url){
   res.writeHead(303,{Location:dest.toString(),"Cache-Control":"no-store","Referrer-Policy":"no-referrer"});return res.end();
  }
  if(path==="/oauth/token"&&req.method==="POST"){
-  const q=new URLSearchParams(await body(req)),key=hash(q.get("code")||""),p=get(codes,key),verifier=q.get("code_verifier")||"";
+  const q=new URLSearchParams(await body(req));
+  if(q.get("grant_type")==="refresh_token"){
+   const t=readCredential(q.get("refresh_token"),"refresh");
+   if(!t||q.get("client_id")!==t.client||(q.get("resource")||resource)!==t.aud)return send(res,400,{error:"invalid_grant"});
+   const requested=q.get("scope")||t.scope;
+   if(!requested.trim()||!requested.trim().split(/\s+/).every(x=>t.scope.split(" ").includes(x)))return send(res,400,{error:"invalid_scope"});
+   const response=tokenResponse({client:t.client,aud:t.aud,scope:[...new Set(requested.trim().split(/\s+/))].join(" ")},t.exp);
+   if(!response)return send(res,400,{error:"invalid_grant"});
+   console.log("[oauth] refresh accepted");return send(res,200,response);
+  }
+  const key=hash(q.get("code")||""),p=get(codes,key),verifier=q.get("code_verifier")||"";
   if(q.get("grant_type")!=="authorization_code"||!p||!validClient(q.get("client_id"))||q.get("client_id")!==p.client||q.get("redirect_uri")!==p.redirect||(q.get("resource")||resource)!==p.aud||! /^[A-Za-z0-9._~-]{43,128}$/.test(verifier)||!equal(hash(verifier),p.challenge))return send(res,400,{error:"invalid_grant"});
-  console.log("[oauth-granted] "+p.granted);codes.delete(key);const token=random();put(tokens,hash(token),{aud:p.aud,scope:p.granted,exp:Date.now()+28800000});return send(res,200,{access_token:token,token_type:"Bearer",expires_in:28800,scope:p.granted});
+  console.log("[oauth-granted] "+p.granted);codes.delete(key);return send(res,200,tokenResponse({client:p.client,aud:p.aud,scope:p.granted},Date.now()+refreshLifetime*1000));
  }
  return send(res,404,{error:"not_found"});
  }catch{return send(res,400,{error:"invalid_request"});}
 }
-function oauthAuthorized(req){const h=req.headers.authorization||"";if(!h.startsWith("Bearer "))return false;const t=get(tokens,hash(h.slice(7)));return t&&t.aud===resource?t:null;}
+function oauthAuthorized(req){const h=req.headers.authorization||"";if(!h.startsWith("Bearer "))return false;return readCredential(h.slice(7),"access");}
 
 async function graph(path,params={}){
  if(!/^v\d+\.\d+$/.test(version))throw new Error("Invalid API version");
